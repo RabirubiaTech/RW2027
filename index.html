@@ -1517,7 +1517,7 @@ function openMoonDetail(){rwShareView="moon";
 refreshMoonCard();
 
 // Set this to the deployed Worker origin (no trailing slash). Never insert the API key here.
-const RW_NOWCAST_WORKER = 'https:rw-rain-nowcastr.capt-117.workers.dev';
+const RW_NOWCAST_WORKER = 'https://rw-rain-nowcastr.capt-117.workers.dev';  
 const rwNowcastLocations={'Fajardo, PR':'fajardo','San Juan, PR':'san-juan','Culebra, PR':'culebra','St. Thomas, USVI':'st-thomas'};
 function rwNowcastMount(){
  const id=rwNowcastLocations[D.activeLocation]; if(!id)return;
