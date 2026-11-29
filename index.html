@@ -1022,8 +1022,8 @@ async function load(){
    J(`https://marine-api.open-meteo.com/v1/marine?${q}&current=wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_period,swell_wave_direction,wind_wave_height,wind_wave_period,sea_surface_temperature&hourly=wave_height,wave_period,wave_direction,swell_wave_height,swell_wave_period,wind_wave_height,wind_wave_period,sea_surface_temperature,sea_level_height_msl&temperature_unit=fahrenheit&forecast_days=7`)]);
   // Use verified, timestamp-aligned hourly probabilities at every selectable location.
   await verifiedRainForecast(q,w);
-  const rw118j=await rw118Nowcast(rwNowcastLocations[nm.trim()]);
-  w.rw120=rw120Data(w,rw118j);
+  const [rw118j,obs]=await Promise.all([rw118Nowcast(rwNowcastLocations[nm.trim()]),rw123Observation(nm.trim())]);
+  w.rw120=rw120Data(w,rw118j);w.rw120.obs=obs;
   if(tideRequest!==rwTideRequest)return;
   const c=w.current,k=m.current,d=w.daily;D.w=w;D.m=m;
   if(isCapCana&&tideRequest===rwTideRequest){
@@ -1533,10 +1533,10 @@ const RW_NOWCAST_WORKER = 'https://rw-rain-nowcastr.capt-117.workers.dev';
 const rw118Cache=new Map();
 async function rw118Nowcast(id){
  if(!id)return null;
- const old=rw118Cache.get(id);if(old&&Date.now()-old.at<600000)return old.promise;
+ const old=rw118Cache.get(id);if(old&&Date.now()-old.at<300000)return old.promise;
  const promise=(async()=>{try{
  const r=await fetch(RW_NOWCAST_WORKER+'/nowcast?location='+encodeURIComponent(id),{cache:'no-store',signal:AbortSignal.timeout(18000)});if(!r.ok)throw Error('Unavailable');const j=await r.json();
- if(j.location!==id||!Number.isFinite(j.retrievedAt)||Date.now()-j.retrievedAt>2100000||j.retrievedAt>Date.now()+60000||!Array.isArray(j.forecast))throw Error('Invalid');
+ if(j.location!==id||!Number.isFinite(j.retrievedAt)||Date.now()-j.retrievedAt>900000||j.retrievedAt>Date.now()+60000||!Array.isArray(j.forecast))throw Error('Invalid');
  return {...j,forecast:j.forecast.filter(p=>Number.isFinite(p.t)&&Number.isFinite(p.rate)&&p.rate>=0).sort((a,b)=>a.t-b.t)};
  }catch{return null}})();rw118Cache.set(id,{at:Date.now(),promise});return promise;
 }
@@ -1544,7 +1544,7 @@ async function rw118Nowcast(id){
 const rwNowcastLocations={'Fajardo, PR':'fajardo','San Juan, PR':'san-juan','Culebra, PR':'culebra','St. Thomas, USVI':'st-thomas','Tortola, BVI':'tortola','St. Croix, USVI':'st-croix','Mayaguez, PR':'mayaguez','Cap Cana, Dominican Republic':'cap-cana'};
 const rw120Time=t=>new Date(t*1000).toLocaleTimeString('en-US',{timeZone:'America/Puerto_Rico',hour:'numeric',minute:'2-digit',hour12:true});
 function rw120Data(w,j,now=Date.now()/1000){
- const valid=j&&Number.isFinite(j.retrievedAt)&&now*1000-j.retrievedAt<=2100000&&j.retrievedAt<=now*1000+60000;
+ const valid=j&&Number.isFinite(j.retrievedAt)&&now*1000-j.retrievedAt<=900000&&j.retrievedAt<=now*1000+60000;
  const minutes=new Map((valid?j.forecast:[]).filter(p=>Number.isFinite(p.t)&&Number.isFinite(p.rate)&&p.rate>=0).map(p=>[Math.floor(p.t/60),p.rate]));
  const a=[];let end=now,amount=0;
  for(let m=Math.floor(now/60);m<Math.ceil((now+14400)/60);m++){if(!minutes.has(m))break;const start=Math.max(now,m*60),stop=Math.min(now+14400,(m+1)*60),rate=minutes.get(m);a.push({start,stop,rate});amount+=rate*(stop-start)/3600;end=stop;}
@@ -1553,12 +1553,23 @@ function rw120Data(w,j,now=Date.now()/1000){
  for(let i=0;i<w.hourly.time.length;i++){const time=w.hourly.time[i],e=Date.parse(time+'Z')/1000-offset;if(e<=now)continue;const begin=e-3600;if(a.length&&begin<end)continue;const v=w.hourly.precipitation_probability[i];rows.push({time,begin,end:e,value:Number.isFinite(v)?v:null});}
  return {a,end,now,amount,rows,peak:a.length?Math.max(...a.map(p=>p.rate)):0,retrievedAt:j?.retrievedAt};
 }
+// V123: nearby airport observations are independent context, not rain at the forecast point.
+async function rw123Observation(location){
+ if(location!=='San Juan, PR')return null;
+ try{const r=await fetch('https://api.weather.gov/stations/TJSJ/observations/latest',{cache:'no-store',signal:AbortSignal.timeout(6000)});if(!r.ok)return {available:false};const p=(await r.json()).properties;
+ const t=Date.parse(p.timestamp),age=Date.now()-t;if(!Number.isFinite(t)||age< -60000||age>3600000)return {available:false};
+ const desc=String(p.textDescription||'');const metar=String(p.rawMessage||'');
+ const wet=/(?:^|\s)[+-]?(?:SH|TS|FZ)?(?:RA|DZ)(?:RA|DZ)?(?=\s|$)/.test(metar)||(!/vicinity|nearby|recent/i.test(desc)&&/\b(rain|drizzle|showers)\b/i.test(desc));
+ return {available:true,t,wet};}catch{return {available:false};}
+}
+function rw123ObservationNote(d){if(!d.obs)return '';if(!d.obs.available)return 'TJSJ observation unavailable';return d.obs.wet?`TJSJ rain observed ${rw120Time(d.obs.t/1000)} · nearby airport`:`TJSJ observation ${rw120Time(d.obs.t/1000)} · no rain reported`;}
 function rw120Nowcast(d,detail=false){
  if(!d.a.length)return '<div class="n">Precision nowcast unavailable.</div>';
  const wet=d.a.find(p=>p.rate>0),duration=d.end-d.now,W=720,L=48,R=704,B=detail?140:64,T=20,ceiling=Math.max(.1,Math.ceil(d.peak/25.4*10)/10),x=t=>L+(t-d.now)/duration*(R-L),y=v=>B-v/25.4/ceiling*(B-T);
+ const conflict=d.obs?.available&&d.obs.wet&&!d.a.some(p=>p.rate>0&&p.start<d.now+3600);
  const path=d.a.map((p,i)=>`${i?'L':'M'}${x(p.start)},${y(p.rate)} L${x(p.stop)},${y(p.rate)}`).join(' '),color=wet?'#479DFF':'#4ADE80';
  const labels=[0,.25,.5,.75,1].map(f=>`<text x="${L+f*(R-L)}" y="${B+22}" text-anchor="${f===0?'start':f===1?'end':'middle'}" fill="#9AB1C4" font-size="15">${f===0?'Now':rw120Time(d.now+f*duration)}</text>`).join('');
- return `<section class="rw120-panel"><div class="n">PRECISION NOWCAST · Rainbow.ai · ${Math.round(duration/60)} min remaining</div><strong style="color:${color}">${wet?'Rain indicated '+rw120Time(wet.start):'No rain indicated'}</strong><svg viewBox="0 0 720 ${B+29}" ${detail?'':'preserveAspectRatio="none"'} style="width:100%;height:auto" role="img" aria-label="Forecast rain intensity in inches per hour">${[0,.5,1].map(f=>`<line x1="${L}" x2="${R}" y1="${B-f*(B-T)}" y2="${B-f*(B-T)}" stroke="#34536C" stroke-dasharray="3 4"/><text x="${L-5}" y="${B-f*(B-T)+4}" text-anchor="end" fill="#9AB1C4" font-size="13">${(ceiling*f).toFixed(2)}</text>`).join('')}<path d="${path} L${R},${B} L${L},${B} Z" fill="${color}" opacity=".17"/><path d="${path}" fill="none" stroke="${color}" stroke-width="3"/>${labels}</svg><div class="n">Expected ${ (d.amount/25.4).toFixed(2)} in · Peak ${(d.peak/25.4).toFixed(2)} in/hr · AST</div>${detail?`<div class="n">Retrieved ${rw120Time(d.retrievedAt/1000)} · Through ${rw120Time(d.end)} · Point forecast; showers may develop.</div>`:''}</section>`;
+ return `<section class="rw120-panel"><div class="n">PRECISION NOWCAST · Rainbow.ai · ${Math.round(duration/60)} min</div><strong style="color:${color}">${conflict?'Airport rain reported · check radar':wet?'Rain indicated '+rw120Time(wet.start):'No rain indicated'}</strong><svg viewBox="0 0 720 ${B+29}" ${detail?'':'preserveAspectRatio="none"'} style="width:100%;height:auto" role="img" aria-label="Forecast rain intensity in inches per hour">${[0,.5,1].map(f=>`<line x1="${L}" x2="${R}" y1="${B-f*(B-T)}" y2="${B-f*(B-T)}" stroke="#34536C" stroke-dasharray="3 4"/><text x="${L-5}" y="${B-f*(B-T)+4}" text-anchor="end" fill="#9AB1C4" font-size="13">${(ceiling*f).toFixed(2)}</text>`).join('')}<path d="${path} L${R},${B} L${L},${B} Z" fill="${color}" opacity=".17"/><path d="${path}" fill="none" stroke="${color}" stroke-width="3"/>${labels}</svg><div class="n">Expected ${ (d.amount/25.4).toFixed(2)} in · Peak ${(d.peak/25.4).toFixed(2)} in/hr · Updated ${rw120Time(d.retrievedAt/1000)} AST</div>${detail?`<div class="n">Retrieved ${rw120Time(d.retrievedAt/1000)} · Through ${rw120Time(d.end)} · Point forecast; showers may develop.</div>${d.obs?`<div class="n">${rw123ObservationNote(d)}${conflict?" · Nowcast indicates dry next hour; locations differ.":""} · <a href="https://radar.weather.gov/station/TJUA/standard" target="_blank" rel="noopener noreferrer">Check NOAA radar</a></div>`:""}`:''}</section>`;
 }
 function rw120Note(d){return d.a.length?`Model bars cover complete hours after nowcast ends (${rw120Time(d.end)} AST). A partial transition hour may be omitted. Rain intensity is not probability.`:'Model probability · hour ending AST; first interval may include elapsed minutes.';}
 function rw120Bars(rows){const n=rows.length;if(!n)return '<text x="20" y="70" fill="#9AB1C4">Forecast unavailable</text>';let g='<g font-size="13" fill="#9AB1C4">';for(const v of [0,50,100]){const y=115-v*.95;g+=`<line x1="40" x2="710" y1="${y}" y2="${y}" stroke="#1E4263" stroke-dasharray="3 4"/><text x="2" y="${y+4}">${v}%</text>`}rows.forEach((p,i)=>{const step=660/n,x=45+i*step,w=step*.72,v=p.value,h=v===null?0:Math.max(1,v*.95);g+=`<rect x="${x}" y="${115-h}" width="${w}" height="${h}" rx="3" fill="${v>60?'#FF5A3C':v>30?'#C9A05A':'#2FD8C4'}"/><text x="${x+w/2}" y="${108-h}" text-anchor="middle" fill="#E8F1F7">${v===null?'–':v+'%'}</text><text x="${x+w/2}" y="132" text-anchor="middle">${rw120Time(p.end).split(/\s+/)[0]}<tspan x="${x+w/2}" dy="11">${rw120Time(p.end).split(/\s+/)[1]}</tspan></text>`});return g+'</g>';}
@@ -1587,7 +1598,7 @@ const LINKS=[
  {cat:'Tropics',i:'🌀',c:'#B58CFF',l:[['National Hurricane Center','https://www.nhc.noaa.gov']]}];
 $('lk').innerHTML=LINKS.map(x=>`<div class="t"><span class="ib" style="background:${x.c}22;color:${x.c}">${x.i}</span><div><b>${x.cat}</b>${x.l.map(l=>`<a href="${l[1]}" target="_blank" rel="noopener">${l[0]}</a>`).join('')}</div></div>`).join('');
 $('sel').onchange=load;
-load();setInterval(load,600000);rvDraw();
+load();setInterval(load,300000);rvDraw();
 </script>
 <script>
 /* V10: chart magnifier opens separately, so normal detail pages still scroll naturally. */
